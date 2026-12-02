@@ -1,0 +1,1141 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tao cac file cua app
+        run: |
+          set -e
+          cat > settings.gradle <<'SLA_EOF_MARKER'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SlaHelper"
+          SLA_EOF_MARKER
+          cat > build.gradle <<'SLA_EOF_MARKER'
+          plugins {
+              id 'com.android.application' version '8.2.2'
+              id 'org.jetbrains.kotlin.android' version '1.9.22'
+          }
+
+          android {
+              namespace 'com.slahelper'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.slahelper'
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              // Project phang: moi file nam o thu muc goc de de tai len GitHub bang dien thoai
+              sourceSets {
+                  main {
+                      manifest.srcFile 'AndroidManifest.xml'
+                      res.srcDirs = ['res']
+                      java.srcDirs = ['src']
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          SLA_EOF_MARKER
+          cat > gradle.properties <<'SLA_EOF_MARKER'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SLA_EOF_MARKER
+          cat > AndroidManifest.xml <<'SLA_EOF_MARKER'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="SLA Helper"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".CropActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape" />
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="true"
+                      android:label="SLA Helper"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          SLA_EOF_MARKER
+          mkdir -p res/xml
+          cat > res/xml/accessibility_config.xml <<'SLA_EOF_MARKER'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="200" />
+          SLA_EOF_MARKER
+          mkdir -p res/values
+          cat > res/values/strings.xml <<'SLA_EOF_MARKER'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_desc">SLA Helper tự chụp màn hình và chạm theo lịch trình bạn đặt để làm nhiệm vụ trong game. Chỉ chạm vào các nút bạn đã chụp mẫu, tuyệt đối không chạm vào màn hình quay tướng.</string>
+          </resources>
+          SLA_EOF_MARKER
+          mkdir -p src
+          cat > src/App.kt <<'SLA_EOF_MARKER'
+          package com.slahelper
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.io.FileNotFoundException
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+
+
+          // ============================================================================
+          // CAU HINH + CHOT AN TOAN
+          // ============================================================================
+          object Cfg {
+              const val GAME_PKG = "com.netmarble.sololv"
+              const val FORBID = "FORBID_"
+              const val REQUIRED_FORBID = "FORBID_draw_screen"
+              const val LOBBY = "lobby_marker"
+              const val SCALE = 4            // thu nho anh 4 lan cho nhanh
+              const val THR = 0.85f          // nguong khop nut
+              const val THR_FORBID = 0.80f   // nguong khop man hinh cam (nhay hon)
+
+              // Ten anh mau chua cac tu nay bi TU CHOI (khong bao gio duoc cham)
+              val BLOCKED = listOf(
+                  "draw", "summon", "gacha", "rate", "ticket", "diamond", "pink",
+                  "buy", "purchase", "recharge", "pay", "shop"
+              )
+
+              val DEFAULT_ROUTINE = """
+          # Cu phap: moi nhiem vu bat dau bang dong "== Ten".
+          # Lenh: tap <anh> [giay_cho] | tap_if <anh> | wait <anh> [giay] | sleep <giay> | back | repeat N ... end
+          # <anh> la ten anh mau da cat trong app. Ten KHONG duoc chua: draw summon gacha rate ticket diamond pink buy purchase recharge pay shop
+
+          == Nhận thư
+          tap btn_mail
+          tap_if btn_claim_all
+          back
+
+          == Nhận nhiệm vụ
+          tap btn_quest
+          tap_if btn_claim_all
+          tap_if btn_claim_all
+          back
+
+          == Quét ải
+          tap btn_gate_menu
+          tap btn_stage_select
+          tap_if btn_sweep_max
+          tap_if btn_sweep_confirm
+          wait result_screen 60
+          tap btn_result_ok
+
+          == Đánh ải thường
+          tap btn_gate_menu
+          tap btn_stage_select
+          repeat 5
+          tap btn_stage_start
+          tap_if btn_auto_off
+          wait result_screen 240
+          tap btn_result_ok
+          end
+
+          == Đánh boss
+          tap btn_boss_menu
+          tap btn_boss_select
+          repeat 3
+          tap btn_stage_start
+          tap_if btn_auto_off
+          wait result_screen 300
+          tap btn_result_ok
+          end
+
+          == Nâng cấp trang bị
+          tap btn_hunter_menu
+          tap btn_equipment_tab
+          tap_if btn_auto_enhance
+          tap_if btn_enhance_confirm
+          back
+          """.trimIndent()
+          }
+
+          class StopReq : RuntimeException()
+          class Danger : RuntimeException()
+          class Blocked(msg: String) : RuntimeException(msg)
+          class Fail(msg: String) : RuntimeException(msg)
+
+          object Guard {
+              fun check(name: String) {
+                  val low = name.lowercase()
+                  if (name.startsWith(Cfg.FORBID) || Cfg.BLOCKED.any { low.contains(it) }) {
+                      throw Blocked("TỪ CHỐI: '$name' liên quan quay tướng/mua bán, bot không được chạm vào.")
+                  }
+              }
+          }
+
+          object Logger {
+              private val lines = ArrayList<String>()
+              @Volatile var onLine: (() -> Unit)? = null
+
+              @Synchronized
+              fun add(s: String) {
+                  val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                  lines.add("$t $s")
+                  if (lines.size > 150) lines.removeAt(0)
+                  onLine?.invoke()
+              }
+
+              @Synchronized
+              fun text(): String = lines.takeLast(40).joinToString("\n")
+          }
+
+          // ============================================================================
+          // NHAN DIEN ANH (khop mau, khong can OpenCV)
+          // ============================================================================
+          class Gray(val w: Int, val h: Int, val d: FloatArray)
+
+          class Hit(val score: Float, val x: Int, val y: Int)
+
+          class Frame(val g: Gray) {
+              val iw = g.w + 1
+              val I = DoubleArray(iw * (g.h + 1))
+              val I2 = DoubleArray(iw * (g.h + 1))
+
+              init {
+                  for (y in 0 until g.h) {
+                      var rs = 0.0
+                      var rs2 = 0.0
+                      for (x in 0 until g.w) {
+                          val v = g.d[y * g.w + x].toDouble()
+                          rs += v
+                          rs2 += v * v
+                          val k = (y + 1) * iw + x + 1
+                          I[k] = I[k - iw] + rs
+                          I2[k] = I2[k - iw] + rs2
+                      }
+                  }
+              }
+          }
+
+          object Img {
+              fun toGray(src: Bitmap): Gray {
+                  val w = maxOf(1, src.width / Cfg.SCALE)
+                  val h = maxOf(1, src.height / Cfg.SCALE)
+                  val small = Bitmap.createScaledBitmap(src, w, h, true)
+                  val px = IntArray(w * h)
+                  small.getPixels(px, 0, w, 0, 0, w, h)
+                  val d = FloatArray(w * h) {
+                      val p = px[it]
+                      0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
+                  }
+                  return Gray(w, h, d)
+              }
+          }
+
+          object Matcher {
+              fun match(f: Frame, t: Gray): Hit? {
+                  val s = f.g
+                  if (t.w > s.w || t.h > s.h) return null
+                  val n = t.w * t.h
+                  var mean = 0.0
+                  for (v in t.d) mean += v
+                  mean /= n
+                  val tz = FloatArray(n) { (t.d[it] - mean).toFloat() }
+                  var tn = 0.0
+                  for (v in tz) tn += v * v
+                  tn = Math.sqrt(tn)
+                  if (tn < 1e-3) return null
+
+                  var best = -2.0
+                  var bx = 0
+                  var by = 0
+                  val maxX = s.w - t.w
+                  val maxY = s.h - t.h
+                  var y = 0
+                  while (y <= maxY) {
+                      var x = 0
+                      while (x <= maxX) {
+                          val sc = at(f, t, tz, tn, n, x, y)
+                          if (sc > best) { best = sc; bx = x; by = y }
+                          x += 2
+                      }
+                      y += 2
+                  }
+                  for (yy in maxOf(0, by - 2)..minOf(maxY, by + 2)) {
+                      for (xx in maxOf(0, bx - 2)..minOf(maxX, bx + 2)) {
+                          val sc = at(f, t, tz, tn, n, xx, yy)
+                          if (sc > best) { best = sc; bx = xx; by = yy }
+                      }
+                  }
+                  return Hit(best.toFloat(), (bx + t.w / 2) * Cfg.SCALE, (by + t.h / 2) * Cfg.SCALE)
+              }
+
+              private fun at(f: Frame, t: Gray, tz: FloatArray, tn: Double, n: Int, x: Int, y: Int): Double {
+                  val iw = f.iw
+                  val a = (y + t.h) * iw + x + t.w
+                  val b = y * iw + x + t.w
+                  val c = (y + t.h) * iw + x
+                  val d0 = y * iw + x
+                  val sum = f.I[a] - f.I[b] - f.I[c] + f.I[d0]
+                  val sq = f.I2[a] - f.I2[b] - f.I2[c] + f.I2[d0]
+                  val v = sq - sum * sum / n
+                  if (v < 1.0) return -1.0
+                  var dot = 0.0
+                  val sd = f.g.d
+                  val sw = f.g.w
+                  for (j in 0 until t.h) {
+                      val so = (y + j) * sw + x
+                      val to = j * t.w
+                      for (i in 0 until t.w) dot += sd[so + i] * tz[to + i]
+                  }
+                  return dot / (Math.sqrt(v) * tn)
+              }
+          }
+
+          // ============================================================================
+          // KHO ANH MAU
+          // ============================================================================
+          class Store(ctx: Context) {
+              val tplDir = File(ctx.filesDir, "templates").apply { mkdirs() }
+              val capDir = File(ctx.filesDir, "captures").apply { mkdirs() }
+
+              companion object {
+                  val cache = ConcurrentHashMap<String, Gray>()
+              }
+
+              fun exists(n: String) = File(tplDir, "$n.png").exists()
+
+              fun forbidNames(): List<String> =
+                  (tplDir.listFiles() ?: emptyArray())
+                      .filter { it.extension == "png" && it.name.startsWith(Cfg.FORBID) }
+                      .map { it.nameWithoutExtension }
+
+              fun gray(n: String): Gray {
+                  cache[n]?.let { return it }
+                  val f = File(tplDir, "$n.png")
+                  if (!f.exists()) throw FileNotFoundException("Thiếu ảnh mẫu: $n")
+                  val b = BitmapFactory.decodeFile(f.path) ?: throw FileNotFoundException("Ảnh mẫu hỏng: $n")
+                  val g = Img.toGray(b)
+                  cache[n] = g
+                  return g
+              }
+
+              fun save(name: String, bmp: Bitmap) {
+                  File(tplDir, "$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                  cache.remove(name)
+              }
+          }
+
+          // ============================================================================
+          // LICH TRINH
+          // ============================================================================
+          sealed class Step {
+              data class Tap(val name: String, val timeout: Int) : Step()
+              data class TapIf(val name: String) : Step()
+              data class Wait(val name: String, val timeout: Int) : Step()
+              data class Sleep(val sec: Long) : Step()
+              object Back : Step()
+              data class Repeat(val n: Int, val body: List<Step>) : Step()
+          }
+
+          object Parser {
+              fun parse(text: String): List<Pair<String, List<Step>>> {
+                  val tasks = ArrayList<Pair<String, MutableList<Step>>>()
+                  val stack = ArrayList<Pair<Int, MutableList<Step>>>()
+                  for (raw in text.lines()) {
+                      val line = raw.trim()
+                      if (line.isEmpty() || line.startsWith("#")) continue
+                      if (line.startsWith("==")) {
+                          tasks.add(Pair(line.removePrefix("==").trim(), ArrayList<Step>() as MutableList<Step>))
+                          stack.clear()
+                          continue
+                      }
+                      if (tasks.isEmpty()) throw IllegalArgumentException("Thiếu dòng '== Tên nhiệm vụ' trước: $line")
+                      val p = line.split(Regex("\\s+"))
+                      val cur = if (stack.isEmpty()) tasks.last().second else stack.last().second
+                      try {
+                          when (p[0]) {
+                              "tap" -> { Guard.check(p[1]); cur.add(Step.Tap(p[1], p.getOrNull(2)?.toInt() ?: 15)) }
+                              "tap_if" -> { Guard.check(p[1]); cur.add(Step.TapIf(p[1])) }
+                              "wait" -> { Guard.check(p[1]); cur.add(Step.Wait(p[1], p.getOrNull(2)?.toInt() ?: 30)) }
+                              "sleep" -> cur.add(Step.Sleep(p[1].toLong()))
+                              "back" -> cur.add(Step.Back)
+                              "repeat" -> stack.add(Pair(p[1].toInt(), ArrayList<Step>() as MutableList<Step>))
+                              "end" -> {
+                                  if (stack.isEmpty()) throw IllegalArgumentException("'end' thừa")
+                                  val (n, body) = stack.removeAt(stack.size - 1)
+                                  val tgt = if (stack.isEmpty()) tasks.last().second else stack.last().second
+                                  tgt.add(Step.Repeat(n, body))
+                              }
+                              else -> throw IllegalArgumentException("Lệnh lạ")
+                          }
+                      } catch (e: Blocked) {
+                          throw e
+                      } catch (e: Exception) {
+                          throw IllegalArgumentException("Dòng lỗi: \"$line\" (${e.message})")
+                      }
+                  }
+                  if (stack.isNotEmpty()) throw IllegalArgumentException("Thiếu 'end' cho repeat")
+                  return tasks
+              }
+
+              fun names(tasks: List<Pair<String, List<Step>>>): List<String> {
+                  val out = LinkedHashSet<String>()
+                  fun walk(l: List<Step>) {
+                      for (s in l) when (s) {
+                          is Step.Tap -> out.add(s.name)
+                          is Step.TapIf -> out.add(s.name)
+                          is Step.Wait -> out.add(s.name)
+                          is Step.Repeat -> walk(s.body)
+                          else -> {}
+                      }
+                  }
+                  for ((_, steps) in tasks) walk(steps)
+                  return out.toList()
+              }
+          }
+
+          // ============================================================================
+          // DICH VU TRO NANG: chup man hinh + cham + nut noi
+          // ============================================================================
+          class BotService : AccessibilityService() {
+              companion object {
+                  @Volatile var inst: BotService? = null
+              }
+
+              lateinit var store: Store
+              private lateinit var wm: WindowManager
+              private val ui = Handler(Looper.getMainLooper())
+              @Volatile var running = false
+              private var worker: Thread? = null
+              private var box: LinearLayout? = null
+              private var toggleBtn: Button? = null
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  inst = this
+                  store = Store(this)
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  showOverlay()
+                  Logger.add("Trợ năng đã bật")
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  running = false
+                  try { box?.let { wm.removeView(it) } } catch (e: Exception) {}
+                  inst = null
+                  super.onDestroy()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun toast(m: String) { ui.post { Toast.makeText(this, m, Toast.LENGTH_LONG).show() } }
+              private fun refreshToggle() { ui.post { toggleBtn?.text = if (running) "⏹" else "▶" } }
+
+              // ---------------- nut noi tren man hinh ----------------
+              private fun showOverlay() {
+                  fun mk(t: String, f: () -> Unit): Button = Button(this).apply {
+                      text = t
+                      textSize = 14f
+                      setPadding(0, 0, 0, 0)
+                      minWidth = 0
+                      minimumWidth = 0
+                      layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                      setOnClickListener { f() }
+                  }
+                  val b = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0x88000000.toInt())
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = dp(110) }
+
+                  val handle = mk("⠿") {}
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = ox + (e.rawX - sx).toInt()
+                              lp.y = oy + (e.rawY - sy).toInt()
+                              wm.updateViewLayout(b, lp)
+                          }
+                      }
+                      true
+                  }
+                  val cam = mk("📷") { captureToFile() }
+                  val tg = mk("▶") { toggle() }
+                  toggleBtn = tg
+                  b.addView(handle); b.addView(cam); b.addView(tg)
+                  box = b
+                  wm.addView(b, lp)
+              }
+
+              private fun captureToFile() {
+                  Thread {
+                      ui.post { box?.visibility = View.INVISIBLE }
+                      Thread.sleep(450)
+                      val bmp = screenshot()
+                      ui.post { box?.visibility = View.VISIBLE }
+                      if (bmp == null) { toast("Chụp màn hình lỗi"); return@Thread }
+                      val f = File(store.capDir, "cap_${System.currentTimeMillis()}.png")
+                      f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                      toast("Đã chụp (${store.capDir.listFiles()?.size ?: 0} ảnh). Vào app SLA Helper để cắt ảnh mẫu.")
+                  }.start()
+              }
+
+              // ---------------- chup man hinh / cham ----------------
+              private fun screenshot(): Bitmap? {
+                  val latch = CountDownLatch(1)
+                  var out: Bitmap? = null
+                  takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : AccessibilityService.TakeScreenshotCallback {
+                      override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                          try {
+                              val hb = r.hardwareBuffer
+                              val b = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                              out = b?.copy(Bitmap.Config.ARGB_8888, false)
+                              hb.close()
+                          } catch (e: Exception) {
+                              Logger.add("Lỗi đọc ảnh: $e")
+                          }
+                          latch.countDown()
+                      }
+                      override fun onFailure(code: Int) {
+                          Logger.add("Chụp màn hình thất bại (mã $code)")
+                          latch.countDown()
+                      }
+                  })
+                  latch.await(5, TimeUnit.SECONDS)
+                  return out
+              }
+
+              private fun tapXY(x: Int, y: Int) {
+                  val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  val latch = CountDownLatch(1)
+                  dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { latch.countDown() }
+                      override fun onCancelled(d: GestureDescription?) { latch.countDown() }
+                  }, null)
+                  latch.await(2, TimeUnit.SECONDS)
+              }
+
+              // ---------------- dieu khien chay ----------------
+              fun toggle() { if (running) stop() else start() }
+
+              fun stop() { running = false; Logger.add("Đang dừng...") }
+
+              fun start() {
+                  if (running) return
+                  if (!store.exists(Cfg.REQUIRED_FORBID)) {
+                      toast("Chưa có ảnh mẫu ${Cfg.REQUIRED_FORBID}. Hãy chụp màn hình Draw và cắt ảnh này trước khi chạy.")
+                      Logger.add("TỪ CHỐI chạy: thiếu ${Cfg.REQUIRED_FORBID}")
+                      return
+                  }
+                  running = true
+                  refreshToggle()
+                  worker = Thread {
+                      try { runAll() }
+                      catch (e: StopReq) { Logger.add("Đã dừng") }
+                      catch (e: Blocked) { Logger.add(e.message ?: "Bị chặn") }
+                      catch (e: Exception) { Logger.add("Lỗi: $e") }
+                      finally { running = false; refreshToggle() }
+                  }.also { it.start() }
+              }
+
+              private fun checkStop() { if (!running) throw StopReq() }
+
+              private fun sleepC(ms: Long) {
+                  var t = 0L
+                  while (t < ms) { checkStop(); Thread.sleep(200); t += 200 }
+              }
+
+              private fun inGame(): Boolean {
+                  if (getSharedPreferences("sla", 0).getBoolean("skipFg", false)) return true
+                  return rootInActiveWindow?.packageName?.toString() == Cfg.GAME_PKG
+              }
+
+              // Chup 1 khung hinh. Neu thay man hinh CAM -> Back va bo nhiem vu.
+              private fun frame(): Frame {
+                  while (true) {
+                      checkStop()
+                      if (!inGame()) { Logger.add("Game không ở trên cùng, chờ..."); sleepC(3000); continue }
+                      val b = screenshot()
+                      if (b == null) { sleepC(1000); continue }
+                      val f = Frame(Img.toGray(b))
+                      for (n in store.forbidNames()) {
+                          val h = Matcher.match(f, store.gray(n))
+                          if (h != null && h.score >= Cfg.THR_FORBID) {
+                              Logger.add("MÀN HÌNH CẤM ($n) -> Back, KHÔNG thao tác")
+                              repeat(3) { performGlobalAction(GLOBAL_ACTION_BACK); Thread.sleep(1000) }
+                              throw Danger()
+                          }
+                      }
+                      return f
+                  }
+              }
+
+              private fun find(f: Frame, name: String): Hit? {
+                  val h = Matcher.match(f, store.gray(name))
+                  return if (h != null && h.score >= Cfg.THR) h else null
+              }
+
+              private fun waitFor(name: String, timeout: Int): Hit? {
+                  val end = System.currentTimeMillis() + timeout * 1000L
+                  while (System.currentTimeMillis() < end) {
+                      val h = find(frame(), name)
+                      if (h != null) return h
+                      sleepC(1000)
+                  }
+                  return null
+              }
+
+              private fun click(name: String, h: Hit) {
+                  Logger.add("tap $name (${h.x},${h.y})")
+                  tapXY(h.x, h.y)
+                  sleepC(1000)
+              }
+
+              private fun exec(s: Step) {
+                  when (s) {
+                      is Step.Tap -> {
+                          Guard.check(s.name)
+                          val h = waitFor(s.name, s.timeout) ?: throw Fail("Không thấy '${s.name}' sau ${s.timeout}s")
+                          click(s.name, h)
+                      }
+                      is Step.TapIf -> {
+                          Guard.check(s.name)
+                          val h = find(frame(), s.name)
+                          if (h != null) click(s.name, h)
+                      }
+                      is Step.Wait -> {
+                          Guard.check(s.name)
+                          waitFor(s.name, s.timeout) ?: throw Fail("Không thấy '${s.name}'")
+                      }
+                      is Step.Sleep -> sleepC(s.sec * 1000)
+                      is Step.Back -> { performGlobalAction(GLOBAL_ACTION_BACK); sleepC(1000) }
+                      is Step.Repeat -> repeat(s.n) { for (x in s.body) exec(x) }
+                  }
+              }
+
+              private fun goLobby(): Boolean {
+                  repeat(7) {
+                      try {
+                          if (find(frame(), Cfg.LOBBY) != null) return true
+                      } catch (e: Danger) {
+                      }
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      sleepC(1200)
+                  }
+                  return false
+              }
+
+              private fun runAll() {
+                  val prefs = getSharedPreferences("sla", 0)
+                  val tasks = Parser.parse(prefs.getString("routine", Cfg.DEFAULT_ROUTINE) ?: Cfg.DEFAULT_ROUTINE)
+                  val loop = prefs.getBoolean("loop", false)
+                  val every = prefs.getInt("every", 60)
+                  Logger.add("Bắt đầu: ${tasks.size} nhiệm vụ")
+                  while (true) {
+                      var fails = 0
+                      for ((title, steps) in tasks) {
+                          checkStop()
+                          Logger.add("=== $title")
+                          try {
+                              if (!goLobby()) throw Fail("Không về được sảnh (thiếu ảnh lobby_marker?)")
+                              for (s in steps) exec(s)
+                              fails = 0
+                          } catch (e: StopReq) {
+                              throw e
+                          } catch (e: Blocked) {
+                              throw e
+                          } catch (e: Fail) {
+                              fails++; Logger.add("Lỗi '$title': ${e.message} (lần $fails)")
+                          } catch (e: Danger) {
+                              fails++; Logger.add("Bỏ '$title' vì gặp màn hình cấm (lần $fails)")
+                          } catch (e: FileNotFoundException) {
+                              fails++; Logger.add("Bỏ '$title': ${e.message} (lần $fails)")
+                          }
+                          if (fails >= 3) { Logger.add("Lỗi liên tiếp 3 lần -> dừng để an toàn"); return }
+                      }
+                      goLobby()
+                      Logger.add("Xong 1 vòng")
+                      if (!loop) return
+                      Logger.add("Nghỉ $every phút...")
+                      sleepC(every * 60_000L)
+                  }
+              }
+          }
+
+
+
+          // ============================================================================
+          // CAC VIEC (cong tac bat/tat) -> tu dong ghep thanh lich trinh
+          // ============================================================================
+          private class Feature(
+              val key: String, val icon: String, val title: String,
+              val desc: String, val body: String, val on: Boolean
+          )
+
+          private val FEATURES = listOf(
+              Feature("mail", "📬", "Nhận thư", "Mở hòm thư và nhận hết quà.",
+                  "== Nhận thư\ntap btn_menu\ntap btn_mail\ntap_if btn_mail_tab\ntap_if btn_claim_all\nback\nback", true),
+              Feature("quest", "📜", "Nhận nhiệm vụ hằng ngày", "Nhận thưởng các nhiệm vụ đã xong.",
+                  "== Nhận nhiệm vụ\ntap btn_quest\ntap_if btn_claim_all\ntap_if btn_claim_all\nback", false),
+              Feature("sweep", "⚡", "Quét ải", "Quét nhanh ải đã qua để lấy thưởng.",
+                  "== Quét ải\ntap btn_gate_menu\ntap btn_stage_select\ntap_if btn_sweep_max\ntap_if btn_sweep_confirm\n" +
+                      "wait result_screen 60\ntap btn_result_ok", false),
+              Feature("stage", "⚔️", "Leo ải (đánh tự động)", "Đánh ải thường 5 lần, bật Auto.",
+                  "== Đánh ải thường\ntap btn_gate_menu\ntap btn_stage_select\nrepeat 5\ntap btn_stage_start\n" +
+                      "tap_if btn_auto_off\nwait result_screen 240\ntap btn_result_ok\nend", false),
+              Feature("boss", "👹", "Đánh boss", "Đánh boss 3 lần, bật Auto.",
+                  "== Đánh boss\ntap btn_boss_menu\ntap btn_boss_select\nrepeat 3\ntap btn_stage_start\n" +
+                      "tap_if btn_auto_off\nwait result_screen 300\ntap btn_result_ok\nend", false),
+              Feature("gear", "🛡️", "Nâng cấp trang bị", "Tự nâng cấp trang bị cho hunter.",
+                  "== Nâng cấp trang bị\ntap btn_hunter_menu\ntap btn_equipment_tab\ntap_if btn_auto_enhance\n" +
+                      "tap_if btn_enhance_confirm\nback", false)
+          )
+
+          private fun featureOn(prefs: SharedPreferences, f: Feature) = prefs.getBoolean("f_" + f.key, f.on)
+
+          private fun buildRoutine(prefs: SharedPreferences): String {
+              val sb = StringBuilder("# Tu dong tao tu cac cong tac\n\n")
+              for (f in FEATURES) if (featureOn(prefs, f)) sb.append(f.body).append("\n\n")
+              return sb.toString()
+          }
+
+          private fun requiredNames(prefs: SharedPreferences): List<String> {
+              val out = LinkedHashSet<String>()
+              out.add(Cfg.REQUIRED_FORBID)
+              out.add(Cfg.LOBBY)
+              try {
+                  out.addAll(Parser.names(Parser.parse(buildRoutine(prefs))))
+              } catch (e: Exception) {
+              }
+              return out.toList()
+          }
+
+          // ============================================================================
+          // HUONG DAN cho tung anh mau
+          // ============================================================================
+          private class Hint(val label: String, val how: String)
+
+          private val HINTS: Map<String, Hint> = mapOf(
+              "FORBID_draw_screen" to Hint("Màn hình Draw (chỉ để tránh)",
+                  "Vào game, bấm Draw, bấm nút 📷, rồi cắt nút vàng 'Draw x10'. App chỉ dùng hình này để nhận ra và TRÁNH màn đó."),
+              "lobby_marker" to Hint("Sảnh chính",
+                  "Đứng ở sảnh, bấm 📷, cắt icon tròn người đang chạy (dưới phải)."),
+              "btn_menu" to Hint("Menu 4 ô vuông",
+                  "Ở sảnh, bấm 📷, cắt icon 4 ô vuông góc trên phải (không lấy chữ NEW)."),
+              "btn_mail" to Hint("Nút Mailbox",
+                  "Bấm menu 4 ô vuông, bấm 📷, cắt icon phong bì Mailbox trong menu."),
+              "btn_mail_tab" to Hint("Tab thư trong Mailbox",
+                  "Trong Mailbox lúc đang ở tab loa, bấm 📷, cắt icon phong bì ở cột trái."),
+              "btn_claim_all" to Hint("Nút Claim All",
+                  "Trong Mailbox tab thư, bấm 📷, cắt nút Claim All (không lấy nút Delete)."),
+              "btn_quest" to Hint("Nút Nhiệm vụ", "Bấm 📷 rồi cắt nút/icon để vào màn Nhiệm vụ."),
+              "btn_gate_menu" to Hint("Nút vào Cổng/Dungeon", "Bấm 📷 rồi cắt nút/icon để vào màn Cổng."),
+              "btn_stage_select" to Hint("Một ải để vào", "Ở danh sách ải, bấm 📷, cắt nút của ải muốn đánh."),
+              "btn_sweep_max" to Hint("Nút Max khi quét ải", "Khi bảng Quét ải hiện, bấm 📷, cắt nút Max."),
+              "btn_sweep_confirm" to Hint("Nút xác nhận quét", "Khi bảng Quét ải hiện, bấm 📷, cắt nút xác nhận quét."),
+              "result_screen" to Hint("Màn hình kết quả", "Khi màn kết quả hiện, bấm 📷, cắt chữ tiêu đề của màn đó."),
+              "btn_result_ok" to Hint("Nút OK ở màn kết quả", "Khi màn kết quả hiện, bấm 📷, cắt nút OK."),
+              "btn_stage_start" to Hint("Nút bắt đầu đánh ải", "Trước khi đánh ải, bấm 📷, cắt nút Bắt đầu."),
+              "btn_auto_off" to Hint("Nút Auto lúc đang tắt", "Khi đang đánh ải mà Auto TẮT, bấm 📷, cắt nút Auto."),
+              "btn_boss_menu" to Hint("Nút vào Boss", "Bấm 📷 rồi cắt nút/icon để vào màn Boss."),
+              "btn_boss_select" to Hint("Nút chọn boss", "Ở màn Boss, bấm 📷, cắt nút boss muốn đánh."),
+              "btn_hunter_menu" to Hint("Nút Hunter", "Bấm 📷 rồi cắt nút/icon để vào màn Hunter."),
+              "btn_equipment_tab" to Hint("Tab Trang bị", "Ở màn Hunter, bấm 📷, cắt tab Trang bị."),
+              "btn_auto_enhance" to Hint("Nút nâng cấp tự động", "Ở màn Trang bị, bấm 📷, cắt nút nâng cấp tự động."),
+              "btn_enhance_confirm" to Hint("Nút xác nhận nâng cấp", "Khi bảng xác nhận nâng cấp hiện, bấm 📷, cắt nút xác nhận.")
+          )
+
+          private fun hintOf(name: String): Hint = HINTS[name] ?: Hint(name, "Bấm 📷 rồi cắt đúng nút/chữ này.")
+
+          // ============================================================================
+          // VIEW CAT ANH: keo ngon tay de chon vung
+          // ============================================================================
+          class CropView(ctx: Context, private val bmp: Bitmap) : View(ctx) {
+              private val paint = Paint().apply { style = Paint.Style.STROKE; color = Color.RED; strokeWidth = 4f }
+              private var sx = 0f; private var sy = 0f; private var ex = 0f; private var ey = 0f
+              private var has = false
+              private var scale = 1f; private var ox = 0f; private var oy = 0f
+
+              override fun onDraw(c: Canvas) {
+                  scale = minOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
+                  ox = (width - bmp.width * scale) / 2
+                  oy = (height - bmp.height * scale) / 2
+                  c.save(); c.translate(ox, oy); c.scale(scale, scale); c.drawBitmap(bmp, 0f, 0f, null); c.restore()
+                  if (has) c.drawRect(minOf(sx, ex), minOf(sy, ey), maxOf(sx, ex), maxOf(sy, ey), paint)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> { sx = e.x; sy = e.y; ex = sx; ey = sy; has = true }
+                      MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> { ex = e.x; ey = e.y }
+                  }
+                  invalidate()
+                  return true
+              }
+
+              fun crop(): Bitmap? {
+                  if (!has) return null
+                  val x0 = ((minOf(sx, ex) - ox) / scale).toInt().coerceIn(0, bmp.width - 1)
+                  val y0 = ((minOf(sy, ey) - oy) / scale).toInt().coerceIn(0, bmp.height - 1)
+                  val x1 = ((maxOf(sx, ex) - ox) / scale).toInt().coerceIn(1, bmp.width)
+                  val y1 = ((maxOf(sy, ey) - oy) / scale).toInt().coerceIn(1, bmp.height)
+                  if (x1 - x0 < 1 || y1 - y0 < 1) return null
+                  return Bitmap.createBitmap(bmp, x0, y0, x1 - x0, y1 - y0)
+              }
+          }
+
+          // ============================================================================
+          // MAN HINH CAT ANH MAU
+          // ============================================================================
+          class CropActivity : Activity() {
+              private lateinit var store: Store
+              private lateinit var prefs: SharedPreferences
+              private var cropView: CropView? = null
+              private var cur: File? = null
+
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  store = Store(this)
+                  prefs = getSharedPreferences("sla", 0)
+                  chooser()
+              }
+
+              private fun files(): List<File> =
+                  (store.capDir.listFiles() ?: emptyArray()).sortedByDescending { it.lastModified() }
+
+              private fun chooser() {
+                  val fs = files()
+                  if (fs.isEmpty()) {
+                      toast("Chưa có ảnh chụp. Mở game, bấm nút 📷 nổi trên màn hình để chụp trước.")
+                      finish(); return
+                  }
+                  val fmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.US)
+                  val items = fs.map { fmt.format(Date(it.lastModified())) }.toTypedArray()
+                  AlertDialog.Builder(this).setTitle("Chọn ảnh chụp để cắt")
+                      .setItems(items) { _, i -> load(fs[i]) }
+                      .setOnCancelListener { if (cropView == null) finish() }
+                      .show()
+              }
+
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+              }
+
+              private fun load(f: File) {
+                  val bmp = BitmapFactory.decodeFile(f.path)
+                  if (bmp == null) { toast("Không đọc được ảnh"); return }
+                  cur = f
+                  val cv = CropView(this, bmp)
+                  cropView = cv
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bar.addView(btn("Ảnh khác") { chooser() })
+                  bar.addView(btn("Lưu mẫu") { saveDialog() })
+                  bar.addView(btn("Xóa ảnh") { f.delete(); cropView = null; chooser() })
+                  bar.addView(btn("Xong") { finish() })
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(cv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                  root.addView(bar)
+                  setContentView(root)
+                  toast("Kéo ngón tay quanh nút/chữ cần nhận diện, rồi bấm 'Lưu mẫu'")
+              }
+
+              private fun saveDialog() {
+                  val crop = cropView?.crop() ?: run { toast("Kéo ngón tay chọn vùng trước"); return }
+                  if (crop.width < 24 || crop.height < 24) { toast("Vùng quá nhỏ (tối thiểu 24px)"); return }
+                  val todo = requiredNames(prefs).filter { !store.exists(it) }
+                  val items = (todo.map { hintOf(it).label + "  (" + it + ")" } + "Tên khác...").toTypedArray()
+                  AlertDialog.Builder(this).setTitle("Lưu thành ảnh mẫu")
+                      .setItems(items) { _, i -> if (i < todo.size) save(todo[i], crop) else askName(crop) }
+                      .show()
+              }
+
+              private fun askName(crop: Bitmap) {
+                  val et = EditText(this).apply { hint = "vd: btn_mail hoặc FORBID_spend_popup" }
+                  AlertDialog.Builder(this).setTitle("Tên ảnh mẫu").setView(et)
+                      .setPositiveButton("Lưu") { _, _ -> save(et.text.toString().trim(), crop) }
+                      .setNegativeButton("Hủy", null).show()
+              }
+
+              private fun save(name: String, crop: Bitmap) {
+                  if (!Regex("[A-Za-z0-9_]+").matches(name)) { toast("Tên chỉ gồm chữ không dấu, số, gạch dưới"); return }
+                  if (!name.startsWith(Cfg.FORBID)) {
+                      try { Guard.check(name) } catch (e: Blocked) { toast(e.message ?: "Bị chặn"); return }
+                  }
+                  store.save(name, crop)
+                  toast("Đã lưu $name")
+              }
+          }
+
+          // ============================================================================
+          // MAN HINH CHINH (don gian: cong tac + 1 nut chay)
+          // ============================================================================
+          class MainActivity : Activity() {
+              private lateinit var prefs: SharedPreferences
+              private lateinit var store: Store
+              private lateinit var status: TextView
+              private lateinit var learn: TextView
+              private lateinit var hintTv: TextView
+              private lateinit var runBtn: Button
+              private lateinit var logTv: TextView
+              private lateinit var loopCb: CheckBox
+              private lateinit var everyEt: EditText
+              private lateinit var skipCb: CheckBox
+              private lateinit var adv: LinearLayout
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  prefs = getSharedPreferences("sla", 0)
+                  store = Store(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(28), dp(16), dp(24))
+                  }
+                  fun tv(t: String = "", size: Float = 16f) = TextView(this).apply {
+                      text = t; textSize = size; setPadding(0, dp(8), 0, dp(8))
+                  }
+                  fun big(t: String, f: () -> Unit) = Button(this).apply {
+                      text = t; isAllCaps = false; textSize = 18f; minHeight = dp(64)
+                      setOnClickListener { f() }
+                  }
+
+                  root.addView(tv("SLA Helper", 28f))
+                  root.addView(tv("Tự chơi Solo Leveling giúp bạn. Tuyệt đối KHÔNG quay tướng, KHÔNG dùng vé quay hay kim cương hồng.", 15f))
+                  status = tv("", 18f); root.addView(status)
+
+                  root.addView(big("① Bật quyền (làm 1 lần)") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      toast("Tìm SLA Helper trong danh sách và bật lên")
+                  })
+
+                  root.addView(tv("② Chọn việc cần làm", 22f))
+                  for (f in FEATURES) {
+                      val sw = Switch(this).apply {
+                          text = f.icon + "  " + f.title; textSize = 19f
+                          isChecked = featureOn(prefs, f)
+                          setPadding(0, dp(10), 0, dp(2))
+                          setOnCheckedChangeListener { _, c ->
+                              prefs.edit().putBoolean("f_" + f.key, c).apply(); refresh()
+                          }
+                      }
+                      root.addView(sw)
+                      root.addView(tv(f.desc, 13f).apply { setTextColor(Color.GRAY); setPadding(0, 0, 0, dp(6)) })
+                  }
+
+                  root.addView(tv("③ Dạy app nhận biết game (làm 1 lần)", 22f))
+                  learn = tv("", 17f); root.addView(learn)
+                  hintTv = tv("", 16f); root.addView(hintTv)
+                  root.addView(big("Mở game để chụp (bấm nút 📷 nổi)") {
+                      val i = packageManager.getLaunchIntentForPackage(Cfg.GAME_PKG)
+                      if (i != null) startActivity(i) else toast("Không tìm thấy game ${Cfg.GAME_PKG}")
+                  })
+                  root.addView(big("Cắt hình đã chụp") {
+                      startActivity(Intent(this, CropActivity::class.java))
+                  })
+
+                  root.addView(tv("④ Chạy", 22f))
+                  runBtn = big("▶ BẮT ĐẦU") { onRun() }
+                  root.addView(runBtn)
+
+                  loopCb = CheckBox(this).apply {
+                      text = "Tự làm lại sau mỗi (phút):"; textSize = 16f
+                      isChecked = prefs.getBoolean("loop", false)
+                  }
+                  everyEt = EditText(this).apply {
+                      setText(prefs.getInt("every", 60).toString()); inputType = InputType.TYPE_CLASS_NUMBER
+                  }
+                  root.addView(loopCb); root.addView(everyEt)
+
+                  adv = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                  skipCb = CheckBox(this).apply {
+                      text = "Bỏ qua kiểm tra game đang ở trên cùng (chỉ bật nếu bot cứ báo game không ở trên cùng)"
+                      isChecked = prefs.getBoolean("skipFg", false)
+                  }
+                  adv.addView(skipCb)
+                  root.addView(Button(this).apply {
+                      text = "Nâng cao ▼"; isAllCaps = false
+                      setOnClickListener { adv.visibility = if (adv.visibility == View.GONE) View.VISIBLE else View.GONE }
+                  })
+                  root.addView(adv)
+
+                  logTv = tv("", 11f).apply { typeface = Typeface.MONOSPACE }
+                  root.addView(logTv)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun onRun() {
+                  val s = BotService.inst
+                  if (s == null) { toast("Chưa bật quyền Trợ năng. Bấm nút ① trước."); return }
+                  if (s.running) { s.stop(); return }
+                  if (FEATURES.none { featureOn(prefs, it) }) { toast("Hãy bật ít nhất 1 việc ở mục ②"); return }
+                  val miss = requiredNames(prefs).filter { !store.exists(it) }
+                  if (miss.isNotEmpty()) {
+                      toast("Còn thiếu ${miss.size} hình ở mục ③. Làm xong mục ③ rồi chạy.")
+                      return
+                  }
+                  prefs.edit()
+                      .putString("routine", buildRoutine(prefs))
+                      .putBoolean("loop", loopCb.isChecked)
+                      .putInt("every", everyEt.text.toString().toIntOrNull() ?: 60)
+                      .putBoolean("skipFg", skipCb.isChecked)
+                      .apply()
+                  s.start()
+                  toast("Chuyển sang game để app làm việc. Nút ▶/⏹ nổi dùng để dừng.")
+              }
+
+              private fun refresh() {
+                  status.text = if (BotService.inst != null) "✅ Quyền đã bật" else "❌ Quyền chưa bật. Bấm nút ① rồi bật SLA Helper."
+                  val need = requiredNames(prefs)
+                  val miss = need.filter { !store.exists(it) }
+                  if (miss.isEmpty()) {
+                      learn.text = "✅ Đã học đủ ${need.size} hình. Có thể bấm BẮT ĐẦU."
+                      hintTv.text = ""
+                  } else {
+                      learn.text = "Đã học ${need.size - miss.size}/${need.size} hình"
+                      val h = hintOf(miss[0])
+                      hintTv.text = "👉 Hình tiếp theo: " + h.label + "\n" + h.how
+                  }
+                  runBtn.text = if (BotService.inst?.running == true) "⏹ DỪNG" else "▶ BẮT ĐẦU"
+                  logTv.text = Logger.text()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+                  Logger.onLine = { runOnUiThread { logTv.text = Logger.text(); refresh() } }
+              }
+
+              override fun onPause() {
+                  Logger.onLine = null
+                  super.onPause()
+              }
+          }
+          SLA_EOF_MARKER
+          ls -R
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlaHelper-apk
+          path: build/outputs/apk/debug/*.apk
